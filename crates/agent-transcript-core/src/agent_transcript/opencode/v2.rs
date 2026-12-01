@@ -25,6 +25,8 @@ pub struct OpenCodeV2Page {
 #[derive(Deserialize)]
 pub struct OpenCodeV2PageCursor {
     pub next: Option<String>,
+    /// Present when a page was read in descending order; walks towards older rows.
+    pub previous: Option<String>,
 }
 
 pub struct OpenCodeV2Snapshot {

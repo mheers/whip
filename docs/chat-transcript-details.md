@@ -65,6 +65,14 @@ while explicit Chat opens and cached local history remain unaffected. When
 enabled, initial history is checkpointed by byte progress so an interrupted
 cold read resumes instead of starting at zero.
 
+An OpenCode v2 cold read opens on the newest page and walks backwards for at
+most `OPENCODE_V2_COLD_PAGES` pages, then hands over to the durable log. Paging
+the complete history is not an option: a long-running session holds tens of
+thousands of messages, each page costs one CLI call over SSH, and a chat that
+closes before the read finishes would restart it from zero. Older rows remain
+reachable through the `previous` cursor for a scroll-back that does not exist
+yet.
+
 Rust normalizes input/output counts to include their respective subsets:
 
 | Source | Input | Output | Outcome |
