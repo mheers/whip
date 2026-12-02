@@ -636,7 +636,7 @@ mod tests {
             None,
             &log(vec![], 10),
             HashMap::from([(
-                "/api/session/ses_v2/message?limit=200&order=asc".into(),
+                "/api/session/ses_v2/message?limit=200&order=desc".into(),
                 serde_json::json!({"data":messages, "cursor":{}}),
             )]),
         );
@@ -698,7 +698,7 @@ mod tests {
                 original.v2_read_state(),
                 &output,
                 HashMap::from([(
-                    "/api/session/ses_v2/message?limit=200&order=asc".into(),
+                    "/api/session/ses_v2/message?limit=200&order=desc".into(),
                     serde_json::json!({"data":[user("msg_new", "authoritative")], "cursor":{}}),
                 )]),
             );

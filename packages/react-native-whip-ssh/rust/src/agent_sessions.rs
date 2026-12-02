@@ -60,6 +60,11 @@ const MAX_FILE_STREAMS: usize = 4;
 const FILE_CHECKPOINT_BYTES: u64 = 256 * 1024;
 const OPENCODE_CHECKPOINT_EVENTS: u64 = 64;
 const OPENCODE_V2_PAGE_SIZE: usize = 200;
+// A cold read opens on the newest pages, never the whole transcript: a busy
+// session holds tens of thousands of messages, and paging all of them over SSH
+// (one CLI call per page) takes minutes and restarts whenever the chat closes.
+// Older messages stay one `previous` cursor away for a future scroll-back.
+const OPENCODE_V2_COLD_PAGES: usize = 3;
 static NEXT_STREAM_CONTEXT: AtomicU64 = AtomicU64::new(1);
 static NEXT_OPERATION_EPOCH: AtomicU64 = AtomicU64::new(1);
 static NEXT_CONTINUITY_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -2945,13 +2950,15 @@ fn stream_data(context: u64, bytes: Vec<u8>) {
                     let checkpoint_base = session
                         .pending_cache_offset
                         .unwrap_or_else(|| core.committed_offset());
-                    let checkpoint_due = update.as_ref().is_some_and(completes_turn)
+                    // Initial history is checkpointed by byte progress only. Once
+                    // caught up, completed turns also make the cache current.
+                    let caught_up = core.initial_history_caught_up();
+                    let checkpoint_due = (caught_up && update.as_ref().is_some_and(completes_turn))
                         || result.committable_offset.saturating_sub(checkpoint_base)
                             >= FILE_CHECKPOINT_BYTES;
                     // Keep at most one full checkpoint in flight per session.
                     // Its durable cursor advances only after the worker commits.
-                    let new_checkpoint = core.initial_history_caught_up()
-                        && session.pending_cache_offset.is_none()
+                    let new_checkpoint = session.pending_cache_offset.is_none()
                         && checkpoint_due
                         && result.committable_offset > checkpoint_base;
                     let cache = new_checkpoint
@@ -3191,13 +3198,21 @@ fn opencode_v2_api_command(path: &str) -> String {
     )
 }
 
-fn opencode_v2_messages_command(session_id: &str, cursor: Option<&str>) -> String {
+fn opencode_v2_messages_command(
+    session_id: &str,
+    cursor: Option<&str>,
+    order: Option<&str>,
+) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.append_pair("limit", &OPENCODE_V2_PAGE_SIZE.to_string());
-    if let Some(cursor) = cursor {
-        query.append_pair("cursor", cursor);
-    } else {
-        query.append_pair("order", "asc");
+    match (cursor, order) {
+        (Some(cursor), _) => {
+            query.append_pair("cursor", cursor);
+        }
+        (None, Some(order)) => {
+            query.append_pair("order", order);
+        }
+        (None, None) => {}
     }
     opencode_v2_api_command(&format!(
         "/api/session/{session_id}/message?{}",
@@ -3248,8 +3263,11 @@ where
     };
     let mut cursor = None;
     let mut seen = HashSet::new();
-    loop {
-        let output = execute(opencode_v2_messages_command(session_id, cursor.as_deref())).await?;
+    for page_index in 0..OPENCODE_V2_COLD_PAGES {
+        // The newest page first, then backwards; each page keeps API order.
+        let order = (page_index == 0).then_some("desc");
+        let output =
+            execute(opencode_v2_messages_command(session_id, cursor.as_deref(), order)).await?;
         let page = serde_json::from_str::<OpenCodeV2Page>(&output).map_err(|error| {
             AgentSessionError::ReadFailed(format!("Invalid OpenCode v2 messages: {error}"))
         })?;
@@ -3257,14 +3275,15 @@ where
             break;
         }
         snapshot.messages.extend(page.data);
-        let Some(next) = page.cursor.next else { break };
-        if next.is_empty() || !seen.insert(next.clone()) {
+        let Some(previous) = page.cursor.previous else { break };
+        if previous.is_empty() || !seen.insert(previous.clone()) {
             return Err(AgentSessionError::ReadFailed(
                 "OpenCode v2 returned a repeated pagination cursor".to_owned(),
             ));
         }
-        cursor = Some(next);
+        cursor = Some(previous);
     }
+    snapshot.messages.reverse();
     Ok(snapshot)
 }
 
@@ -4194,13 +4213,12 @@ mod tests {
     }
 
     #[test]
-    fn opencode_v2_pagination_reads_all_pages_and_encodes_opaque_cursors() {
+    fn opencode_v2_pagination_reads_backwards_from_the_newest_page() {
         let cursor = "opaque/+?&'$(false)";
         let mut responses = [
             serde_json::json!({ "data": { "id": "ses_v2" } }),
-            serde_json::json!({ "data": [{ "id": "msg_one", "type": "user", "text": "hello" }], "cursor": { "next": cursor } }),
-            serde_json::json!({ "data": [{ "id": "msg_two", "type": "assistant", "content": [] }], "cursor": { "next": "last" } }),
-            serde_json::json!({ "data": [], "cursor": {} }),
+            serde_json::json!({ "data": [{ "id": "msg_two", "type": "assistant", "content": [] }, { "id": "msg_one", "type": "user", "text": "hello" }], "cursor": { "previous": cursor } }),
+            serde_json::json!({ "data": [{ "id": "msg_zero", "type": "user", "text": "older" }], "cursor": {} }),
         ].into_iter();
         let mut commands = Vec::new();
         let snapshot =
@@ -4209,8 +4227,16 @@ mod tests {
                 std::future::ready(Ok(responses.next().unwrap().to_string()))
             }))
             .unwrap();
-        assert_eq!(snapshot.messages.len(), 2);
-        assert_eq!(commands.len(), 4);
+        // The newest page arrives first (descending); the transcript keeps API order.
+        assert_eq!(
+            snapshot
+                .messages
+                .iter()
+                .map(|message| message["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["msg_zero", "msg_one", "msg_two"]
+        );
+        assert_eq!(commands.len(), 3);
         let request = |command: &str| {
             let argv = shlex::split(command).unwrap();
             url::Url::parse(&format!("http://localhost{}", argv.last().unwrap())).unwrap()
@@ -4223,13 +4249,36 @@ mod tests {
                 .collect::<HashMap<_, _>>()
                 .get("order")
                 .unwrap(),
-            "asc"
+            "desc"
         );
         let second = request(&commands[2]);
         let query = second.query_pairs().collect::<HashMap<_, _>>();
         assert_eq!(query.get("cursor").unwrap(), cursor);
         assert!(!query.contains_key("order"));
         assert_eq!(query.get("limit").unwrap(), "200");
+    }
+
+    #[test]
+    fn opencode_v2_cold_read_is_bounded_to_the_recent_window() {
+        // A long transcript must not page through its whole history: the phone
+        // opens on the newest messages and the durable log keeps them current.
+        let mut calls = 0;
+        let snapshot =
+            futures::executor::block_on(fetch_opencode_v2_snapshot("ses_v2", |_| {
+                calls += 1;
+                std::future::ready(Ok(if calls == 1 {
+                    serde_json::json!({ "data": { "id": "ses_v2" } }).to_string()
+                } else {
+                    serde_json::json!({
+                        "data": [{ "id": format!("msg_{calls}") }],
+                        "cursor": { "previous": format!("cursor-{calls}") },
+                    })
+                    .to_string()
+                }))
+            }))
+            .unwrap();
+        assert_eq!(snapshot.messages.len(), OPENCODE_V2_COLD_PAGES);
+        assert_eq!(calls, OPENCODE_V2_COLD_PAGES + 1);
     }
 
     #[test]
@@ -4243,7 +4292,7 @@ mod tests {
                 } else if fail_read && calls == 3 {
                     Err(AgentSessionError::ReadFailed("SSH disconnected".into()))
                 } else {
-                    Ok(serde_json::json!({ "data": [{ "id": "msg_one" }], "cursor": { "next": "same" } }).to_string())
+                    Ok(serde_json::json!({ "data": [{ "id": "msg_one" }], "cursor": { "previous": "same" } }).to_string())
                 })
             }));
             assert!(result.is_err());
@@ -4842,7 +4891,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_stream_checkpoints_after_history_and_waits_for_confirmation() {
+    fn codex_stream_checkpoints_during_initial_history_and_waits_for_confirmation() {
         let manager = test_manager("checkpoint-host");
         manager.connected();
         let binding = manager
@@ -4875,20 +4924,29 @@ mod tests {
         streams().write().insert(context, stream_context);
 
         stream_data(context, chunk.clone());
-        stream_data(context, chunk.clone());
-        assert!(manager.inner.state.lock().checkpoints.is_empty());
-        stream_data(context, chunk.clone());
         let first_token = {
             let state = manager.inner.state.lock();
             assert_eq!(state.checkpoints.len(), 1);
             state.checkpoints.keys().next().unwrap().clone()
         };
+        // A second chunk cannot start another checkpoint while the first is
+        // still in flight, even though it crosses the byte threshold.
         stream_data(context, chunk.clone());
         assert_eq!(manager.inner.state.lock().checkpoints.len(), 1);
 
         assert!(manager.confirm_cache(&first_token));
-        stream_data(context, chunk);
+        stream_data(context, chunk.clone());
         assert_eq!(manager.inner.state.lock().checkpoints.len(), 1);
+        let second_token = {
+            let state = manager.inner.state.lock();
+            state
+                .checkpoints
+                .keys()
+                .find(|token| **token != first_token)
+                .unwrap()
+                .clone()
+        };
+        assert!(manager.confirm_cache(&second_token));
         streams().write().remove(&context);
     }
 
