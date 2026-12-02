@@ -13,6 +13,8 @@ use pi::{pi_transcript_find_command, resolve_pi_path, validate_pi_session};
 mod automatic_speech_tests;
 mod opencode_v2;
 #[cfg(test)]
+mod read_state_tests;
+#[cfg(test)]
 mod row_restore_tests;
 
 use std::collections::{HashMap, HashSet};
@@ -3753,7 +3755,9 @@ mod tests {
         ));
     }
 
-    fn persisted_test_manager(runtime_id: &str) -> (tempfile::TempDir, AgentSessionManager) {
+    pub(super) fn persisted_test_manager(
+        runtime_id: &str,
+    ) -> (tempfile::TempDir, AgentSessionManager) {
         let directory = tempfile::tempdir().unwrap();
         let mut manager = test_manager(runtime_id);
         let database =

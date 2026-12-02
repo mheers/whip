@@ -12,6 +12,97 @@ fn snapshot() -> OpenCodeV2Snapshot {
 }
 
 #[test]
+fn v2_fallback_snapshot_keeps_the_confirmed_log_position() {
+    let mut core = OpenCodeSessionCore::new("ses_v2");
+    core.apply_v2_sync(OpenCodeV2Sync::Full {
+        snapshot: snapshot(),
+        sequence: Some(42),
+    })
+    .unwrap();
+
+    // An unreadable durable log still delivers a snapshot. It cannot confirm a
+    // position, so the last confirmed one stays: the next poll replays from it
+    // and validates every event before applying anything.
+    let mut fallback = snapshot();
+    fallback.messages.truncate(2);
+    core.apply_v2_sync(OpenCodeV2Sync::Full {
+        snapshot: fallback,
+        sequence: None,
+    })
+    .unwrap();
+    let history = core.v2_read_state().unwrap().history;
+    assert_eq!(history.sequence, 42);
+    assert_eq!(history.message_ids, ["msg_user", "msg_context"]);
+    // Without a previous position a snapshot still starts cold.
+    let mut fresh = OpenCodeSessionCore::new("ses_v2");
+    fresh
+        .apply_v2_sync(OpenCodeV2Sync::Full {
+            snapshot: snapshot(),
+            sequence: None,
+        })
+        .unwrap();
+    assert!(fresh.v2_read_state().is_none());
+
+    // The retained position is durable and drives the next incremental read.
+    let mut restored = OpenCodeSessionCore::new("ses_v2");
+    restored.restore_cache(&core.cache_blob().unwrap()).unwrap();
+    let history = restored.v2_read_state().unwrap().history;
+    assert_eq!(history.sequence, 42);
+    assert!(
+        restored
+            .apply_v2_sync(OpenCodeV2Sync::Changes {
+                info: snapshot().info,
+                history: OpenCodeV2History {
+                    sequence: 43,
+                    ..history
+                },
+                messages: vec![],
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(restored.v2_read_state().unwrap().history.sequence, 43);
+}
+
+#[test]
+fn v2_incremental_cache_restores_its_read_state_and_turns() {
+    let mut core = OpenCodeSessionCore::new("ses_v2");
+    core.apply_v2_sync(OpenCodeV2Sync::Full {
+        snapshot: snapshot(),
+        sequence: Some(42),
+    })
+    .unwrap();
+    let history = core.v2_read_state().unwrap().history;
+    let mut assistant = serde_json::json!({"id":"msg_new","type":"assistant","content":[{"type":"text","text":"answer"}]});
+    assistant["time"] = serde_json::json!({"created": 6000, "completed": 6500});
+    core.apply_v2_sync(OpenCodeV2Sync::Changes {
+        info: snapshot().info,
+        history: OpenCodeV2History {
+            sequence: 44,
+            message_ids: [
+                history.message_ids.clone(),
+                vec!["msg_new_user".into(), "msg_new".into()],
+            ]
+            .concat(),
+        },
+        messages: vec![
+            serde_json::json!({"id":"msg_new_user","type":"user","text":"next question"}),
+            assistant,
+        ],
+    })
+    .unwrap();
+
+    let mut restored = OpenCodeSessionCore::new("ses_v2");
+    restored.restore_cache(&core.cache_blob().unwrap()).unwrap();
+    assert_eq!(
+        restored.v2_read_state().unwrap().history,
+        core.v2_read_state().unwrap().history
+    );
+    assert_eq!(restored.state().messages, core.state().messages);
+    assert_eq!(restored.state().turns, core.state().turns);
+}
+
+#[test]
 fn v2_only_completed_compactions_show_a_notice_with_the_available_summary() {
     let mut core = OpenCodeSessionCore::new("ses_v2");
     for (status, summary) in [

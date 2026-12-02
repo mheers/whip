@@ -102,6 +102,14 @@ impl OpenCodeSessionCore {
     ) -> Result<Option<AgentTranscriptUpdate>, OpenCodeTranscriptError> {
         let (info, mut messages, history) = match sync {
             OpenCodeV2Sync::Full { snapshot, sequence } => {
+                // A snapshot whose log position is unknown (the durable log could
+                // not be read, or its watermark was empty) must not discard the
+                // position the server confirmed earlier. The snapshot replaces
+                // the visible window, so the IDs follow it; the next poll replays
+                // from the retained position, and every event, gap and rollback
+                // is still validated before it is applied.
+                let sequence =
+                    sequence.or_else(|| self.v2_history.as_ref().map(|history| history.sequence));
                 let history = sequence
                     .map(|sequence| {
                         Ok::<_, OpenCodeTranscriptError>(OpenCodeV2History {
