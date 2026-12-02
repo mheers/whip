@@ -37,11 +37,13 @@ compaction. Tap it to read the summary when OpenCode supplies text. V1
 assembles the summary assistant's text parts. V2 reads the completed
 compaction message directly.
 
-The first read captures a durable log watermark before fetching all message
-pages. The host filters this initial log to its final `log.synced` frame, so old
-event bodies do not cross SSH. The reader applies a complete snapshot only after
-all pages succeed, and saves the watermark and every API message ID alongside
-the projected cache, including IDs for hidden context and control messages.
+The first read captures a durable log watermark before fetching the newest
+message pages: at most three, starting at the newest, so opening a long
+transcript does not replay its whole history over SSH. The host filters this
+initial log to its final `log.synced` frame, so old event bodies do not cross
+SSH. The reader applies the snapshot only after every page succeeds, and saves
+the watermark and every API message ID alongside the projected cache, including
+IDs for hidden context and control messages.
 
 Later polls read only durable events after that watermark and session metadata.
 Unchanged history transfers no message bodies. Events invalidate individual
@@ -51,8 +53,8 @@ then reads only changed messages on the new branch. Reconnecting with a current
 cache resumes from its saved watermark. Older caches need one complete read.
 
 Missing or regressed watermarks, log gaps, unsupported event types/versions,
-compaction, and unavailable individual messages fall back to a complete
-snapshot. A fallback snapshot keeps the last server-confirmed watermark: the
+compaction, and unavailable individual messages fall back to a fresh snapshot
+window. A fallback snapshot keeps the last server-confirmed watermark: the
 snapshot replaces the visible window and the next poll replays from the retained
 position, so one unreadable log read cannot demote a transcript to cold reads for
 the rest of its life; without a confirmed position the snapshot starts cold. The

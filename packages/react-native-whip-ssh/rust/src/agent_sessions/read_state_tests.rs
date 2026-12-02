@@ -223,7 +223,7 @@ fn failed_log_read_preserves_the_confirmed_watermark() {
     let (sync, commands) = poll(
         Some(cached),
         |_| Err(AgentSessionError::ReadFailed("log read timed out".into())),
-        vec![("limit=200&order=asc", cold_page())],
+        vec![("limit=200&order=desc", cold_page())],
     );
     let sync = sync.unwrap();
     assert!(
@@ -301,7 +301,7 @@ fn stale_watermark_rebases_a_rollback_the_cache_cannot_apply() {
             ))
         },
         vec![(
-            "limit=200&order=asc",
+            "limit=200&order=desc",
             json!({ "data": [user("msg_kept", "kept")], "cursor": {} }),
         )],
     );
@@ -348,7 +348,7 @@ fn log_gap_rebases_to_a_full_snapshot() {
             ))
         },
         vec![(
-            "limit=200&order=asc",
+            "limit=200&order=desc",
             json!({ "data": [user("msg_gap", "gap")], "cursor": {} }),
         )],
     );
@@ -379,7 +379,7 @@ fn corrupt_checkpoint_cold_reads_instead_of_trusting_a_watermark() {
     let (sync, commands) = poll(
         None,
         |_| Ok(marker(7)),
-        vec![("limit=200&order=asc", cold_page())],
+        vec![("limit=200&order=desc", cold_page())],
     );
     assert_eq!(
         commands[0],
