@@ -52,10 +52,14 @@ cache resumes from its saved watermark. Older caches need one complete read.
 
 Missing or regressed watermarks, log gaps, unsupported event types/versions,
 compaction, and unavailable individual messages fall back to a complete
-snapshot. The watermark precedes message reads, so concurrent events are replayed
-on the next poll. Failed reads preserve the previous history and cursor. Cached
-history remains available offline, and v1 event sequences cannot be reused as
-v2 log positions or local snapshot revisions.
+snapshot. A fallback snapshot keeps the last server-confirmed watermark: the
+snapshot replaces the visible window and the next poll replays from the retained
+position, so one unreadable log read cannot demote a transcript to cold reads for
+the rest of its life; without a confirmed position the snapshot starts cold. The
+watermark precedes message reads, so concurrent events are replayed on the next
+poll. Failed reads preserve the previous history and cursor. Cached history
+remains available offline, and v1 event sequences cannot be reused as v2 log
+positions or local snapshot revisions.
 
 V2 polls the durable log after each 1.2-second delay while active.
 Both OpenCode versions switch to a 60-second fallback after five quiet seconds

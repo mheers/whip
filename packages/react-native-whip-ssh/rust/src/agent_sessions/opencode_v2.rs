@@ -204,20 +204,26 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<String, AgentSessionError>>,
 {
-    let after = cached.as_ref().map(|cached| cached.history.sequence);
-    let log = execute(log_command(session_id, after))
+    let confirmed = cached.as_ref().map(|cached| cached.history.sequence);
+    let log = execute(log_command(session_id, confirmed))
         .await
         .and_then(|output| parse_log(session_id, &output));
+    // An unreadable log falls back to a snapshot, but it must not discard the
+    // position the server already confirmed: without it every later poll would
+    // cold-read pages instead of replaying from the durable log.
+    let fallback = |snapshot, sequence: Option<u64>| OpenCodeV2Sync::Full {
+        snapshot,
+        sequence: sequence.or(confirmed),
+    };
     let Ok(log) = log else {
         // Older v2 servers or an untrustworthy log retain snapshot compatibility.
-        return Ok(OpenCodeV2Sync::Full {
-            snapshot: fetch_opencode_v2_snapshot(session_id, execute).await?,
-            sequence: None,
-        });
+        return Ok(fallback(
+            fetch_opencode_v2_snapshot(session_id, execute).await?,
+            None,
+        ));
     };
-    let full = |snapshot, sequence| OpenCodeV2Sync::Full { snapshot, sequence };
     let Some(cached) = cached else {
-        return Ok(full(
+        return Ok(fallback(
             fetch_opencode_v2_snapshot(session_id, execute).await?,
             log.sequence,
         ));
@@ -226,7 +232,7 @@ where
         .sequence
         .filter(|sequence| *sequence >= cached.history.sequence)
     else {
-        return Ok(full(
+        return Ok(fallback(
             fetch_opencode_v2_snapshot(session_id, execute).await?,
             log.sequence,
         ));
@@ -241,7 +247,7 @@ where
     for event in &log.events {
         let seq = event.sequence;
         if previous.checked_add(1) != Some(seq) || changes.event(&event.value).is_none() {
-            return Ok(full(
+            return Ok(fallback(
                 fetch_opencode_v2_snapshot(session_id, execute).await?,
                 Some(sequence),
             ));
@@ -249,7 +255,7 @@ where
         previous = seq;
     }
     if previous != sequence {
-        return Ok(full(
+        return Ok(fallback(
             fetch_opencode_v2_snapshot(session_id, execute).await?,
             Some(sequence),
         ));
@@ -271,7 +277,7 @@ where
         let Some(value) = value.filter(|value| value["id"].as_str() == Some(id)) else {
             // A concurrent rollback may delete a row after the captured log
             // watermark. Rebase now and replay that rollback on the next poll.
-            return Ok(full(
+            return Ok(fallback(
                 fetch_opencode_v2_snapshot(session_id, execute).await?,
                 Some(sequence),
             ));
